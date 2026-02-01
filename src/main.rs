@@ -113,11 +113,14 @@ async fn main() {
         .route("/lnurl-auth", get(lnurl_auth_challenge))
         .route("/lnurl-auth/verify", get(lnurl_auth_verify))
         // Channel request endpoints
-        .route("/channel-request", get(channel_request))
+        .route("/request-channel", get(channel_request))
         .route("/open-channel", get(open_channel))
         // Withdraw endpoints
-        .route("/withdraw-request", get(withdraw_request))
+        .route("/request-withdraw", get(withdraw_request))
         .route("/withdraw", get(withdraw))
+        // Node auth endpoints (CLN signmessage/checkmessage)
+        .route("/auth-challenge", get(node_auth_challenge))
+        .route("/auth-response", get(node_auth_response))
         // Status endpoint
         .route("/status", get(status))
         .with_state(shared_state);
@@ -126,10 +129,12 @@ async fn main() {
     println!("Endpoints:");
     println!("  GET /lnurl-auth?action=login     - Get LNURL-auth challenge");
     println!("  GET /lnurl-auth/verify           - Verify LNURL-auth signature");
-    println!("  GET /channel-request             - Request channel info");
+    println!("  GET /request-channel             - Request channel info");
     println!("  GET /open-channel                - Open channel callback");
-    println!("  GET /withdraw-request            - Request withdraw info");
+    println!("  GET /request-withdraw            - Request withdraw info");
     println!("  GET /withdraw                    - Withdraw callback");
+    println!("  GET /auth-challenge              - Get node auth challenge (CLN signmessage)");
+    println!("  GET /auth-response               - Verify node auth (CLN checkmessage)");
     println!("  GET /status                      - Server status");
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
@@ -362,6 +367,129 @@ async fn lnurl_auth_verify(
     )
 }
 
+
+// ============================================================================
+// NODE AUTH ENDPOINTS (CLN signmessage/checkmessage)
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct NodeAuthChallengeResponse {
+    k1: String,
+}
+
+// GET /auth-challenge
+// Returns a random k1 for the client to sign with lightning-cli signmessage
+async fn node_auth_challenge(
+    State(state): State<SharedState>,
+) -> (StatusCode, Json<NodeAuthChallengeResponse>) {
+    let k1 = generate_k1();
+
+    {
+        let mut state = state.lock().await;
+        state.auth_challenges.insert(k1.clone(), (std::time::Instant::now(), AuthAction::Login));
+    }
+
+    println!("Generated node auth challenge: k1={}", k1);
+
+    (StatusCode::OK, Json(NodeAuthChallengeResponse { k1 }))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeAuthResponseParams {
+    k1: String,
+    signature: String,
+    pubkey: String,
+}
+
+// GET /auth-response?k1=...&signature=...&pubkey=...
+// Verifies the zbase32 signature using CLN checkmessage
+async fn node_auth_response(
+    State(state): State<SharedState>,
+    Query(params): Query<NodeAuthResponseParams>,
+) -> (StatusCode, Json<AuthVerifyResponse>) {
+    println!("Node auth response: k1={}, pubkey={}", params.k1, params.pubkey);
+
+    // Check if k1 exists
+    {
+        let state_guard = state.lock().await;
+        if !state_guard.auth_challenges.contains_key(&params.k1) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(AuthVerifyResponse {
+                    status: "ERROR".to_string(),
+                    reason: Some("Invalid or expired k1".to_string()),
+                }),
+            );
+        }
+    }
+
+    // Parse pubkey
+    let pubkey: cln_rpc::primitives::PublicKey = match params.pubkey.parse() {
+        Ok(pk) => pk,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(AuthVerifyResponse {
+                    status: "ERROR".to_string(),
+                    reason: Some(format!("Invalid pubkey: {}", e)),
+                }),
+            );
+        }
+    };
+
+    // Use CLN checkmessage to verify the zbase signature
+    let request = cln_rpc::model::requests::CheckmessageRequest {
+        message: params.k1.clone(),
+        zbase: params.signature.clone(),
+        pubkey: Some(pubkey),
+    };
+
+    let mut state_guard = state.lock().await;
+    match state_guard.cln_client.call(cln_rpc::Request::CheckMessage(request)).await {
+        Ok(cln_rpc::Response::CheckMessage(response)) => {
+            if response.verified {
+                state_guard.auth_challenges.remove(&params.k1);
+                state_guard.authenticated_users.insert(
+                    params.pubkey.clone(),
+                    UserSession {
+                        linking_key: params.pubkey.clone(),
+                        authenticated_at: std::time::Instant::now(),
+                    },
+                );
+                println!("Node auth successful for pubkey: {}", params.pubkey);
+                (
+                    StatusCode::OK,
+                    Json(AuthVerifyResponse {
+                        status: "OK".to_string(),
+                        reason: None,
+                    }),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(AuthVerifyResponse {
+                        status: "ERROR".to_string(),
+                        reason: Some("Signature verification failed".to_string()),
+                    }),
+                )
+            }
+        }
+        Ok(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AuthVerifyResponse {
+                status: "ERROR".to_string(),
+                reason: Some("Unexpected response type".to_string()),
+            }),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AuthVerifyResponse {
+                status: "ERROR".to_string(),
+                reason: Some(format!("checkmessage failed: {}", e)),
+            }),
+        ),
+    }
+}
 
 // CHANNEL REQUEST ENDPOINTS __________________
 
@@ -667,9 +795,7 @@ async fn status(
 }
 
 // CONFIG ______
-
-// TODO: Update these with actual address
-const PUB_KEY: &str = "027abed8fa24a7adb86d322e88c5ba76ab9f56d6c935314c01dd3416f47c9d8364";
-const NODE_ADDRESS: &str = "127.0.0.1:49735";
-const SERVER_HOST: &str = "127.0.0.1"; 
+const PUB_KEY: &str = "";
+const NODE_ADDRESS: &str = "";
+const SERVER_HOST: &str = "";
 const SERVER_PORT: u16 = 3000;
